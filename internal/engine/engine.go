@@ -22,6 +22,7 @@ import (
 	"github.com/LatticeNet/lattice-probe/internal/spec"
 
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/include"
@@ -235,13 +236,24 @@ func (e *Engine) Run(ctx context.Context, req *spec.Request) (*spec.Result, erro
 	if !ok {
 		return nil, errors.New("tested outbound vanished after create")
 	}
-	r := &run{e: e, plan: plan, st: st, test: test, opts: opts, res: res}
+	chainOutbounds := make([]adapter.Outbound, len(plan.Chain))
+	for i, idx := range plan.Chain {
+		ob, ok := manager.Outbound(tags[idx])
+		if !ok {
+			return nil, fmt.Errorf("chain outbound %d vanished after create", idx)
+		}
+		chainOutbounds[i] = ob
+	}
+	r := &run{e: e, plan: plan, st: st, test: test, chainOutbounds: chainOutbounds, opts: opts, res: res}
 	stage, msg := r.measure(ctx)
 	if refusal := st.Refused(); refusal != nil {
 		return nil, spec.Refuse(refusal.Error())
 	}
 	for i := range res.Targets {
 		res.Targets[i].Error = names.Replace(res.Targets[i].Error)
+	}
+	for i := range res.Segments {
+		res.Segments[i].Error = names.Replace(res.Segments[i].Error)
 	}
 	return finish(stage, msg), nil
 }
@@ -251,6 +263,9 @@ func (e *Engine) finish(res *spec.Result, plan *policy.Plan, began time.Time, st
 	res.Error = policy.Redact(msg, plan.Secrets)
 	for i := range res.Targets {
 		res.Targets[i].Error = policy.Redact(res.Targets[i].Error, plan.Secrets)
+	}
+	for i := range res.Segments {
+		res.Segments[i].Error = policy.Redact(res.Segments[i].Error, plan.Secrets)
 	}
 	if res.UDP != nil {
 		res.UDP.Error = policy.Redact(res.UDP.Error, plan.Secrets)

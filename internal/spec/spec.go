@@ -52,6 +52,10 @@ const (
 	// accepts Request.CustomTargets. A server checks it before sending
 	// any, because an older probe ignores the field and refuses the ids.
 	CapabilityCustomTargets = "custom_targets"
+	// CapabilitySegments in Health.Capabilities says this probe accepts
+	// Request.Segments and reports per-hop SegmentResult diagnostics for
+	// multi-hop causal attribution (Design 34).
+	CapabilitySegments = "segments"
 )
 
 // Stage names where a probe stopped. The first group appears in a 200
@@ -86,6 +90,11 @@ type Request struct {
 	Throughput      bool              `json:"throughput"`
 	ThroughputBytes int64             `json:"throughput_bytes"`
 	TimeoutMS       int               `json:"timeout_ms"`
+	// Segments asks the probe to measure each hop in the chain individually
+	// (direct reachability for the root hop, plus one-sample prefix target
+	// reachability for intermediate hops) so callers can pinpoint the exact
+	// failing hop in multi-hop relay-to-exit topologies (Design 34).
+	Segments bool `json:"segments,omitempty"`
 }
 
 // CustomTarget is a target the operator saved in lattice-server. The server
@@ -103,16 +112,17 @@ type CustomTarget struct {
 // Result is the answer to every completed probe, including one whose
 // outbound failed.
 type Result struct {
-	Valid      bool           `json:"valid"`
-	Stage      Stage          `json:"stage"`
-	Error      string         `json:"error"`
-	Server     Server         `json:"server"`
-	Targets    []TargetResult `json:"targets"`
-	Exit       *Exit          `json:"exit"`
-	UDP        *UDP           `json:"udp"`
-	Throughput *Throughput    `json:"throughput"`
-	Engine     EngineInfo     `json:"engine"`
-	TookMS     float64        `json:"took_ms"`
+	Valid      bool            `json:"valid"`
+	Stage      Stage           `json:"stage"`
+	Error      string          `json:"error"`
+	Server     Server          `json:"server"`
+	Segments   []SegmentResult `json:"segments,omitempty"`
+	Targets    []TargetResult  `json:"targets"`
+	Exit       *Exit           `json:"exit"`
+	UDP        *UDP            `json:"udp"`
+	Throughput *Throughput     `json:"throughput"`
+	Engine     EngineInfo      `json:"engine"`
+	TookMS     float64         `json:"took_ms"`
 
 	// Types lists the outbound types of the request for logging. It never
 	// carries anything the caller typed beyond the allowed type names.
@@ -126,6 +136,20 @@ type Server struct {
 	Reachable bool    `json:"reachable"`
 	RTTMS     float64 `json:"rtt_ms"`
 	Network   string  `json:"network"`
+}
+
+// SegmentResult is the diagnostic outcome for one hop in a probed outbound
+// chain (Seq=1 is the first hop from the probe). Status is "ok", "failed", or
+// "unknown".
+type SegmentResult struct {
+	Seq       int     `json:"seq"`
+	Tag       string  `json:"tag"`
+	Type      string  `json:"type"`
+	Address   string  `json:"address"`
+	Network   string  `json:"network"`
+	Status    string  `json:"status"` // ok | failed | unknown
+	ConnectMS float64 `json:"connect_ms,omitempty"`
+	Error     string  `json:"error,omitempty"`
 }
 
 // Dist summarises delay samples in milliseconds with one decimal.
