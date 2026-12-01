@@ -68,12 +68,14 @@ type Plan struct {
 	Order           []int // creation order: every outbound after its detour
 	Test            int   // index of the outbound to measure
 	Root            int   // index of the first hop of Test's chain
+	Chain           []int // ordered hop indices from Root to Test
 	Targets         []Target
 	Samples         int
 	UDP             bool
 	Throughput      bool
 	ThroughputBytes int64
 	Timeout         time.Duration
+	Segments        bool
 	Secrets         []string
 }
 
@@ -143,8 +145,14 @@ func Parse(req *spec.Request, targets []spec.Target, rules TargetRules) (*Plan, 
 		return nil, spec.Malformed("test is required when the request carries more than one outbound")
 	}
 	p.Root = p.Test
+	revChain := []int{p.Test}
 	for p.Outbounds[p.Root].Detour != "" {
 		p.Root = byTag[p.Outbounds[p.Root].Detour]
+		revChain = append(revChain, p.Root)
+	}
+	p.Chain = make([]int, len(revChain))
+	for i := range revChain {
+		p.Chain[i] = revChain[len(revChain)-1-i]
 	}
 
 	if p.Targets, err = pickTargets(req, targets, rules); err != nil {
@@ -178,6 +186,7 @@ func Parse(req *spec.Request, targets []spec.Target, rules TargetRules) (*Plan, 
 	}
 	p.UDP = req.UDP
 	p.Throughput = req.Throughput
+	p.Segments = req.Segments
 	return p, nil
 }
 

@@ -147,9 +147,9 @@ func TestHealthAndTargets(t *testing.T) {
 	if health["engine"] != "sing-box" || health["max_inflight"] != float64(32) || health["targets"] != float64(3) {
 		t.Errorf("health %v", health)
 	}
-	// lattice-server sends custom targets only to a probe that says it
-	// takes them.
-	if caps, _ := health["capabilities"].([]any); len(caps) != 1 || caps[0] != spec.CapabilityCustomTargets {
+	// lattice-server checks capabilities before sending custom targets or
+	// requesting per-hop segment attribution.
+	if caps, _ := health["capabilities"].([]any); len(caps) != 2 || caps[0] != spec.CapabilityCustomTargets || caps[1] != spec.CapabilitySegments {
 		t.Errorf("capabilities %v", health["capabilities"])
 	}
 

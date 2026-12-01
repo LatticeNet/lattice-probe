@@ -24,12 +24,13 @@ import (
 
 // run is the measurement half of one probe.
 type run struct {
-	e    *Engine
-	plan *policy.Plan
-	st   *guardState
-	test adapter.Outbound
-	opts []option.Outbound
-	res  *spec.Result
+	e              *Engine
+	plan           *policy.Plan
+	st             *guardState
+	test           adapter.Outbound
+	chainOutbounds []adapter.Outbound // ordered from Root to Test, matching plan.Chain
+	opts           []option.Outbound
+	res            *spec.Result
 }
 
 // sampleCtx bounds one network step by the per-sample deadline and by
@@ -53,12 +54,21 @@ func (r *run) measure(ctx context.Context) (spec.Stage, string) {
 	// (an obfuscation the probe cannot speak drops it), so the targets
 	// still run and decide.
 	if serverErr != nil && r.res.Server.Network == "tcp" {
+		if r.plan.Segments {
+			r.recordSegmentsAfterRootFail(serverErr)
+		}
 		return spec.StageServer, "server unreachable: " + measure.OneLine(serverErr)
 	}
 
 	out := r.sampleTargets(ctx)
 	if r.st.Refused() != nil {
 		return spec.StagePolicy, ""
+	}
+	if r.plan.Segments {
+		r.measureSegments(ctx, serverErr, out)
+		if r.st.Refused() != nil {
+			return spec.StagePolicy, ""
+		}
 	}
 	if !out.anyOK && !out.gotResponse {
 		switch {
@@ -114,6 +124,155 @@ func (r *run) checkServer(ctx context.Context) error {
 	r.res.Server.Reachable = true
 	r.res.Server.RTTMS = measure.MS(rtt)
 	return nil
+}
+
+func (r *run) recordSegmentsAfterRootFail(serverErr error) {
+	segs := make([]spec.SegmentResult, 0, len(r.plan.Chain))
+	for pos, idx := range r.plan.Chain {
+		ob := r.plan.Outbounds[idx]
+		seg := spec.SegmentResult{
+			Seq:     pos + 1,
+			Tag:     ob.Tag,
+			Type:    ob.Type,
+			Address: ob.Server(),
+			Network: networkOf(ob.Type),
+		}
+		if pos == 0 {
+			seg.Status = "failed"
+			seg.Error = measure.OneLine(serverErr)
+		} else {
+			seg.Status = "unknown"
+			seg.Error = "not probed: earlier hop unreachable"
+		}
+		segs = append(segs, seg)
+	}
+	r.res.Segments = segs
+}
+
+// measureSegments produces per-hop reachability results (Design 34) so a
+// failing multi-hop chain names the first hop whose prefix fails while its
+// predecessor succeeds.
+//   - Hop 1 (root) reuses the direct server reachability check already run.
+//   - When the full chain succeeded, every hop is proven "ok" without extra traffic.
+//   - When the full chain failed, each intermediate hop prefix runs one bounded
+//     TCP connect to the next hop's server through that prefix outbound (or
+//     reports "unknown" for UDP/QUIC hops that cannot be TCP-probed directly).
+func (r *run) measureSegments(ctx context.Context, serverErr error, out targetOutcome) {
+	chain := r.plan.Chain
+	if len(chain) == 0 {
+		return
+	}
+	segs := make([]spec.SegmentResult, len(chain))
+	for pos, idx := range chain {
+		ob := r.plan.Outbounds[idx]
+		segs[pos] = spec.SegmentResult{
+			Seq:     pos + 1,
+			Tag:     ob.Tag,
+			Type:    ob.Type,
+			Address: ob.Server(),
+			Network: networkOf(ob.Type),
+			Status:  "unknown",
+		}
+	}
+
+	// Hop 1: direct server check.
+	if r.res.Server.Reachable {
+		segs[0].Status = "ok"
+		segs[0].ConnectMS = r.res.Server.RTTMS
+	} else if serverErr != nil {
+		if r.res.Server.Network == "tcp" || (!out.anyOK && !out.gotResponse) {
+			segs[0].Status = "failed"
+			segs[0].Error = measure.OneLine(serverErr)
+		}
+	}
+
+	// If end-to-end traffic reached the target (even if the target answered with
+	// an unexpected HTTP status), every hop along the chain carried traffic.
+	if out.anyOK || out.gotResponse {
+		for pos := range segs {
+			if segs[pos].Status != "ok" {
+				segs[pos].Status = "ok"
+			}
+		}
+		r.res.Segments = segs
+		return
+	}
+
+	// End-to-end failed: probe each hop prefix sequentially with one bounded
+	// sample against the first target so attribution proves the protocol-level
+	// tunnel up through each hop (catching early-data/delayed-dial proxies such
+	// as Shadowsocks where DialContext returns before upstream TCP connects).
+	if len(r.plan.Targets) == 0 {
+		r.res.Segments = segs
+		return
+	}
+	target := r.plan.Targets[0]
+	chk := measure.Check{URL: target.URL, Method: target.Method, Expect: target.Expect, BodyContains: target.BodyContains}
+	opt := r.httpOptions()
+
+	for pos := 0; pos < len(chain); pos++ {
+		if pos == 0 && segs[0].Status == "failed" {
+			for k := 1; k < len(chain); k++ {
+				segs[k].Status = "unknown"
+				segs[k].Error = "not probed: earlier hop failed"
+			}
+			break
+		}
+		// The final hop was already measured by sampleTargets above and failed.
+		if pos == len(chain)-1 {
+			if ctx.Err() != nil {
+				segs[pos].Status = "unknown"
+				segs[pos].Error = "not probed: probe deadline"
+				break
+			}
+			if len(chain) == 1 {
+				// Single-hop chain: hop 1 TCP may have succeeded, but protocol/target failed.
+				if segs[0].Status == "ok" && !out.gotResponse && out.firstErr != "" {
+					segs[0].Status = "failed"
+					segs[0].Error = out.firstErr
+				}
+			} else {
+				segs[pos].Status = "failed"
+				if out.firstErr != "" {
+					segs[pos].Error = out.firstErr
+				} else {
+					segs[pos].Error = "end-to-end target probe failed"
+				}
+			}
+			break
+		}
+		if ctx.Err() != nil {
+			for k := pos; k < len(chain); k++ {
+				segs[k].Status = "unknown"
+				segs[k].Error = "not probed: probe deadline"
+			}
+			break
+		}
+		prefixOut := r.chainOutbounds[pos]
+		sctx, cancel := r.sampleCtx(ctx)
+		s := measure.HTTPSample(sctx, prefixOut, chk, opt)
+		cancel()
+		if r.st.Refused() != nil {
+			r.res.Segments = segs
+			return
+		}
+		if s.OK() || s.Status != 0 {
+			segs[pos].Status = "ok"
+			if s.Cold > 0 {
+				segs[pos].ConnectMS = measure.MS(s.Cold)
+			}
+			continue
+		}
+		segs[pos].Status = "failed"
+		segs[pos].Error = measure.TargetError(s.Err)
+		for k := pos + 1; k < len(chain); k++ {
+			segs[k].Status = "unknown"
+			segs[k].Error = "not probed: earlier hop failed"
+		}
+		break
+	}
+
+	r.res.Segments = segs
 }
 
 func (r *run) quicReach(ctx context.Context, outboundType string, opt option.Outbound, dest M.Socksaddr) (time.Duration, error) {
